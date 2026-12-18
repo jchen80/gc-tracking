@@ -1,0 +1,17 @@
+# Conda environment for the DLC pipeline
+# Create with:   conda env create -f environment.yaml
+# Then run with: conda activate gc
+name: gc
+channels:
+  - conda-forge
+dependencies:
+  - python=3.10
+  - pandas        # dataframes + read_hdf + to_excel
+  - numpy         # numerics
+  - pytables      # HDF5 backend for pd.read_hdf on the DLC *_el.h5
+  - openpyxl      # write the per-target *.xlsx tables
+  - scipy         # signal helpers (parity with the original notebook)
+  - matplotlib    # QC and per-bout plots
+  - opencv        # read video frames in the exploratory notebook
+  - pyyaml        # bout_params.yaml config
+  - ffmpeg        # clip_bouts.py cuts the per-bout video clips
