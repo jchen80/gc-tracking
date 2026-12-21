@@ -86,7 +86,9 @@ class BoutReviewer:
         ax.imshow(frame, cmap="gray", vmin=0, vmax=255)
         if changed.any():
             ax.contour(changed, levels=[0.5], colors="r", linewidths=0.8)
-        ax.set_title(f"{side}, frame {i}, score {detector.scores[i]}", fontsize=10)
+        scored = detector.scored_frame(i)
+        source = "" if scored == i else f" (from frame {scored})"
+        ax.set_title(f"{side}, frame {i}, score {detector.scores[i]}{source}", fontsize=10)
         self.fig.canvas.draw_idle()
 
     def _press(self, event):
