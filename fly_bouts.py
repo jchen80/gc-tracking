@@ -8,6 +8,8 @@ four side cameras and one top camera.
 
 Run it with detect_bouts.py. review_bouts.py has the window for checking the pixel threshold.
 """
+import json
+import os
 import re
 import shutil
 import subprocess
@@ -24,9 +26,14 @@ import yaml
 
 SIDES = ["lfside", "rfside", "lbside", "rbside"]
 TOP = "top"
-# e.g. CantonS_rig1_experiment_02_20261205_182706_lbside_white_5.0mm, or ..._top
+# a video as the rig writes it, e.g. rig1_experiment_02_20261218_152714_lbside_camera.mp4
+VIDEO_PATTERN = re.compile(r"(?P<acq>.+)_(?P<view>(?:lf|rf|lb|rb)side|top)_camera\.mp4")
+# a folder holding one camera, e.g. CantonS_rig1_experiment_02_20261205_182706_lbside_white_5.0mm, or ..._top
 FOLDER_PATTERN = re.compile(r"(?P<acq>.+)_(?P<view>(?:lf|rf|lb|rb)_?side|top)(?:_.*)?")
+DATE_PATTERN = re.compile(r"\d{4}_\d{2}_\d{2}")
+RESULT_FOLDERS = {"bouts", "dlc", "figures"}      # never searched for recordings
 CLIP_PATTERN = re.compile(r"bout_\d+_frames_\d+-\d+\.mp4")
+SCAN_THREADS = 4         # more than this is slower: the threads mostly wait for each other
 MAX_MISSING_S = 5.0      # most time that may be missing from the end of a timestamp file
 
 
@@ -48,8 +55,11 @@ class DetectionParams:
     min_bout_s: float = 0.5     # bouts shorter than this are dropped (after merging, before padding)
     pad_s: float = 0.5          # added before and after each bout
     n_background: int = 60      # frames used for the background median
+    scan_every: int = 10        # score every 10th frame (9 per second at 90 fps); 1 = every frame
 
     def __post_init__(self):
+        if self.scan_every < 1:
+            raise ValueError("scan_every must be at least 1")
         if 2 * self.pad_s > self.merge_s:
             raise ValueError("pad_s can be at most half of merge_s, otherwise neighboring bouts would overlap")
 
@@ -70,13 +80,13 @@ class Camera:
     """One MJPEG video and its <video name>_timestamps.csv. Each frame is a separate JPEG in the file,
     so frames are read straight from their position instead of through slow video seeking."""
 
-    def __init__(self, folder, view):
+    def __init__(self, video, view):
         self.view = view
-        self.video = Path(folder) / f"{Path(folder).name}.mp4"
+        self.video = Path(video)
         self.csv = self.video.with_name(f"{self.video.stem}_timestamps.csv")
         for path in (self.video, self.csv):
             if not path.exists():      # also catches a file copied into the wrong camera's folder
-                found = [p.name for p in Path(folder).iterdir() if not p.name.startswith(".")]
+                found = [p.name for p in path.parent.iterdir() if not p.name.startswith(".")]
                 raise FileNotFoundError(f"{path.name} is not in its folder (found: {found})")
 
     @cached_property
@@ -165,7 +175,8 @@ def largest_blob(diff, thresh):
 class BoutDetector:
     """Finds the fly in one side camera. Each frame gets a score: 1 + the highest pixel threshold at which
     a blob of at least min_area is still there (0 = no such blob). The fly is in view when
-    score > pixel_thresh, so a new pixel_thresh never needs a new scan."""
+    score > pixel_thresh, so a new pixel_thresh never needs a new scan. Only every scan_every-th frame is
+    scored; the frames around it get the same score, so bouts start and end within about half a step."""
 
     def __init__(self, camera, params, cache):
         self.camera, self.params, self.cache = camera, params, Path(cache)
@@ -175,18 +186,21 @@ class BoutDetector:
         return [self.params.min_area, self.params.n_background, self.camera.video.stat().st_size]
 
     def _load_or_scan(self):
+        """Background, and the score of every scan_every-th frame."""
+        step = self.params.scan_every
         if self._scan is None and self.cache.exists():
             with np.load(self.cache) as f:
-                if list(f["key"]) == self._cache_key():
-                    self._scan = f["background"], f["scores"]
+                saved_step = int(f["step"]) if "step" in f else 1      # older scans have every frame
+                if list(f["key"]) == self._cache_key() and step % saved_step == 0:
+                    self._scan = f["background"], f["scores"][::step // saved_step]
         if self._scan is None:
             n = self.camera.n_frames
-            with ThreadPoolExecutor() as pool:
+            with ThreadPoolExecutor(SCAN_THREADS) as pool:
                 sample = np.linspace(0, n - 1, self.params.n_background).astype(int)
                 background = np.median(list(pool.map(self.camera.read_small, sample)), axis=0).astype(np.uint8)
-                scores = np.array(list(pool.map(lambda i: self._score(i, background), range(n))), dtype=np.int16)
+                scores = np.array(list(pool.map(lambda i: self._score(i, background), range(0, n, step))), dtype=np.int16)
             self.cache.parent.mkdir(parents=True, exist_ok=True)
-            np.savez_compressed(self.cache, background=background, scores=scores, key=self._cache_key())
+            np.savez_compressed(self.cache, background=background, scores=scores, key=self._cache_key(), step=step)
             self._scan = background, scores
         return self._scan
 
@@ -206,9 +220,15 @@ class BoutDetector:
     def background(self):
         return self._load_or_scan()[0]
 
-    @property
+    def scored_frame(self, i):
+        """The scored frame nearest to frame i, which is where frame i's score comes from."""
+        step, last = self.params.scan_every, len(self._load_or_scan()[1]) - 1
+        return np.minimum((i + step // 2) // step, last) * step
+
+    @cached_property
     def scores(self):
-        return self._load_or_scan()[1]
+        """One score per frame of the video."""
+        return self._load_or_scan()[1][self.scored_frame(np.arange(self.camera.n_frames)) // self.params.scan_every]
 
     def bouts(self, pixel_thresh=None):
         """One row per bout. start_frame/end_frame include the padding; fly_start/fly_end don't."""
@@ -226,6 +246,47 @@ class BoutDetector:
                          "start_time": times[first], "end_time": times[last], "max_score": self.scores[group].max()})
         columns = ["start_frame", "end_frame", "fly_start", "fly_end", "start_time", "end_time", "max_score"]
         return pd.DataFrame(rows, columns=columns).astype(np.int64)
+
+
+# ---------- finding the recordings ----------
+
+def acquisition_name(recording, folders):
+    """The recording's name with the folders it is in prepended, e.g.
+    CantonS_LD_2.5_mm_white / 2026_12_18 / rig1_experiment_02 / rig1_experiment_02_20261218_152714
+    -> CantonS_LD_2.5_mm_white_rig1_experiment_02_20261218_152714.
+    Folders that only repeat the start of the recording's name or its date are left out."""
+    def repeated(folder):
+        return (f"{recording}_".startswith(f"{folder}_")
+                or DATE_PATTERN.fullmatch(folder) and folder.replace("_", "") in recording.split("_"))
+    return "_".join([*(f for f in folders if not repeated(f)), recording])
+
+
+def find_recordings(raw_dir, out_dir=None):
+    """{acquisition name: {view: video}} for every recording in raw_dir, however deeply it is nested.
+    Finds videos as the rig writes them (all cameras in one folder, <recording>_<view>_camera.mp4) and
+    folders holding one camera each (<recording>_<view>_.../ with a video of the same name)."""
+    raw_dir = Path(raw_dir).resolve()
+    out_dir = Path(out_dir).resolve() if out_dir else None
+    found = {}
+    for path, subdirs, files in os.walk(raw_dir):
+        folder = Path(path)
+        subdirs[:] = sorted(d for d in subdirs if not d.startswith(".") and d not in RESULT_FOLDERS
+                            and folder / d != out_dir)
+        videos = [(m, folder / f) for f in sorted(files) if (m := VIDEO_PATTERN.fullmatch(f))]
+        parents = folder.relative_to(raw_dir).parts
+        one_camera = FOLDER_PATTERN.fullmatch(folder.name) if parents and not subdirs else None
+        if one_camera and (f"{folder.name}.mp4" in files or not videos):
+            videos = [(one_camera, folder / f"{folder.name}.mp4")]      # Camera complains if it doesn't exist
+            parents = parents[:-1]
+        if not videos and any(f.endswith(".mp4") and not f.startswith(".") for f in files):
+            print(f"skipping videos with unexpected names in {folder}")
+        for m, video in videos:
+            name, view = acquisition_name(m["acq"], parents), m["view"].replace("_", "")
+            views = found.setdefault(name, {})
+            if view in views:
+                raise ValueError(f"two {view} videos for {name}:\n  {views[view]}\n  {video}")
+            views[view] = video
+    return found
 
 
 # ---------- cameras recorded together ----------
@@ -252,30 +313,36 @@ def clip_name(index, bout):
 class Acquisition:
     """The cameras recorded together. Results go to out_dir/<acquisition name>/."""
 
-    def __init__(self, name, folders, params, out_dir):
+    def __init__(self, name, videos, params, out_dir):
         self.name, self.params, self.out_dir = name, params, Path(out_dir) / name
-        self.cameras = {view: Camera(folder, view) for view, folder in folders.items()}
+        self.cameras = {view: Camera(video, view) for view, video in videos.items()}
         self.top = self.cameras.get(TOP)
         self.detectors = {side: BoutDetector(self.cameras[side], params, self.out_dir / "scores" / f"{side}.npz")
                           for side in SIDES if side in self.cameras}
         if not self.detectors:
             raise ValueError("no side cameras found")
 
-    @staticmethod
-    def find_folders(raw_dir):
-        """{acquisition name: {view: folder}} for every camera folder in raw_dir. Loose files are ignored."""
-        found = {}
-        for folder in sorted(p for p in Path(raw_dir).iterdir() if p.is_dir()):
-            m = FOLDER_PATTERN.fullmatch(folder.name)
-            if m is None:
-                print(f"skipping folder with unexpected name: {folder.name}")
-                continue
-            views = found.setdefault(m["acq"], {})
-            view = m["view"].replace("_", "")
-            if view in views:
-                raise ValueError(f"two {view} folders for {m['acq']}")
-            views[view] = folder
-        return found
+    def _inputs(self):
+        """What the results depend on: the settings, and the size of every video and timestamp file."""
+        return {"settings": asdict(self.params),
+                "files": {view: [c.video.stat().st_size, c.csv.stat().st_size] for view, c in self.cameras.items()}}
+
+    def is_done(self, action):
+        """True if action ("detect" or "clip") already finished with these settings and videos,
+        and everything it wrote is still there."""
+        try:
+            done = json.loads((self.out_dir / f"{action}_done.json").read_text())
+            return done["inputs"] == self._inputs() and all((self.out_dir / f).exists() for f in done["outputs"])
+        except (FileNotFoundError, ValueError, KeyError):
+            return False
+
+    def mark_done(self, action, outputs):
+        """Record that action finished; outputs are the paths it wrote, relative to out_dir."""
+        record = {"inputs": self._inputs(), "outputs": sorted(outputs)}
+        (self.out_dir / f"{action}_done.json").write_text(json.dumps(record, indent=1))
+
+    def _mark_started(self, action):
+        (self.out_dir / f"{action}_done.json").unlink(missing_ok=True)
 
     @cached_property
     def t0(self):
@@ -305,8 +372,10 @@ class Acquisition:
                                             ignore_index=True))
         side = side[["side", "bout", *side.columns.drop(["side", "bout"])]]
         self.out_dir.mkdir(parents=True, exist_ok=True)
+        self._mark_started("detect")
         side.to_csv(self.out_dir / "side_bouts.csv", index=False)
         top.rename_axis("bout").to_csv(self.out_dir / "top_bouts.csv")
+        self.mark_done("detect", ["side_bouts.csv", "top_bouts.csv"])
         return side, top
 
     def write_clips(self):
@@ -316,10 +385,13 @@ class Acquisition:
         if self.top is not None:
             top = self.top_bouts(tables)
             tables[TOP] = top[top["start_frame"] >= 0]
+        self._mark_started("clip")
+        outputs = []
         for view, bouts in tables.items():
             folder = self.out_dir / "clips" / view
             folder.mkdir(parents=True, exist_ok=True)
             wanted = {clip_name(b.Index, b): b for b in bouts.itertuples()}
+            outputs += [f"clips/{view}/{name}" for name in wanted]
             old = [p for p in folder.iterdir() if CLIP_PATTERN.fullmatch(p.name) and p.name not in wanted]
             for path in old:
                 path.unlink()
@@ -327,3 +399,4 @@ class Acquisition:
             for name in new:
                 self.cameras[view].write_clip(wanted[name].start_frame, wanted[name].end_frame, folder / name)
             print(f"  {view}: {len(new)} clips written, {len(wanted) - len(new)} already there, {len(old)} outdated deleted")
+        self.mark_done("clip", outputs)
